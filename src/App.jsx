@@ -24,6 +24,8 @@ import { supabase, hasSupabase } from "./lib/supabase";
 import { layoutLocationTasks, locationName, makeLocationLanes, taskLocationLaneId } from "./lib/location-lanes";
 import { compareLocations, weekBounds } from "./lib/location-comparison";
 import { isOverdue, localDateKey, overdueDates } from "./lib/overdue";
+import { taskTimesForDatabase, toUtcTimestamp } from "./lib/task-time";
+import { hourFromDrop } from "./lib/drag-time";
 
 const HOURS = Array.from({ length: 24 }, (_, index) => index);
 const dateValue = (input) => new Date(`${input}T00:00:00`);
@@ -32,10 +34,6 @@ const formatDateISO = (date) => {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
-};
-const toLocalDateTimeString = (date) => {
-  const pad = (value) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 };
 const formatMinutes = (minutes) => {
   if (!minutes || Number(minutes) <= 0) return "0m";
@@ -276,8 +274,7 @@ resource_id: task.resourceId,
 title: task.title,
 type: task.type,
 person: task.person,
-start_at: task.start,
-end_at: task.end,
+...taskTimesForDatabase(task),
 status: task.status,
 note: task.note,
 issue_reason: task.issueReason || null,
@@ -445,6 +442,7 @@ export default function StandardWorkBoard() {
   const [selectedTeamMember, setSelectedTeamMember] = useState("");
   const [timingFilter, setTimingFilter] = useState("all");
   const [draggedTaskId, setDraggedTaskId] = useState(null);
+  const dragGrabOffset = useRef(0);
   const [pendingMove, setPendingMove] = useState(null);
   const [viewMode, setViewMode] = useState("day");
   const [laneMode, setLaneMode] = useState("resource");
@@ -1610,12 +1608,13 @@ export default function StandardWorkBoard() {
 
   const handleTaskDragStart = (event, task) => {
     if (!task) return;
+    dragGrabOffset.current = event.clientX - event.currentTarget.getBoundingClientRect().left;
     setDraggedTaskId(task.id);
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", String(task.id));
   };
 
-  const handleTaskDrop = (event, laneId, dateKey, hour = 9) => {
+  const handleTaskDrop = (event, laneId, dateKey, hour = 9, timeGrid = false) => {
     event.preventDefault();
     const taskId = Number(event.dataTransfer.getData("text/plain")) || draggedTaskId;
     const taskToMove = tasks.find((task) => task.id === taskId);
@@ -1632,6 +1631,10 @@ export default function StandardWorkBoard() {
     const originalEnd = new Date(taskToMove.end);
     const durationMs = originalEnd.getTime() - originalStart.getTime();
     const targetStart = dateValue(dateKey);
+    if (timeGrid) {
+      const bounds = event.currentTarget.parentElement.getBoundingClientRect();
+      hour = hourFromDrop(event.clientX, bounds.left, bounds.width, dragGrabOffset.current);
+    }
     targetStart.setHours(hour, 0, 0, 0);
     const targetEnd = new Date(targetStart.getTime() + durationMs);
 
@@ -1701,14 +1704,13 @@ export default function StandardWorkBoard() {
     }
 
     const movedStart = new Date(pendingMove.targetStart);
-    const movedEnd = new Date(pendingMove.targetEnd);
     const durationMs = new Date(taskToMove.end).getTime() - new Date(taskToMove.start).getTime();
     const updatedTask = {
       ...taskToMove,
       resourceId: laneMode === "resource" ? pendingMove.targetLaneId : taskToMove.resourceId,
       person: laneMode === "person" ? pendingMove.targetLaneId : taskToMove.person,
-      start: toLocalDateTimeString(movedStart),
-      end: toLocalDateTimeString(new Date(movedStart.getTime() + durationMs)),
+      start: toUtcTimestamp(movedStart),
+      end: toUtcTimestamp(new Date(movedStart.getTime() + durationMs)),
       updated_at: new Date().toISOString(),
       updated_by: getCurrentUserName(session, profile),
     };
@@ -1875,7 +1877,9 @@ export default function StandardWorkBoard() {
   };
 
   const addTask = async () => {
-    if (!form.title.trim() || !form.person.trim() || new Date(form.end) <= new Date(form.start)) {
+    const formStart = new Date(form.start);
+    const formEnd = new Date(form.end);
+    if (!form.title.trim() || !form.person.trim() || !Number.isFinite(formStart.getTime()) || !Number.isFinite(formEnd.getTime()) || formEnd <= formStart) {
       setNotice("Add a valid assignee and a start/end time that makes sense.");
       return;
     }
@@ -1913,8 +1917,8 @@ export default function StandardWorkBoard() {
         title: form.title,
         type: form.type,
         person: form.person,
-        start: form.start,
-        end: form.end,
+        start: toUtcTimestamp(formStart),
+        end: toUtcTimestamp(formEnd),
         note: form.note,
         updated_at: new Date().toISOString(),
         updated_by: getCurrentUserName(session, profile),
@@ -1934,8 +1938,8 @@ export default function StandardWorkBoard() {
       title: form.title,
       type: form.type,
       person: form.person,
-      start: form.start,
-      end: form.end,
+      start: toUtcTimestamp(formStart),
+      end: toUtcTimestamp(formEnd),
       status: "scheduled",
       note: form.note,
       updated_at: new Date().toISOString(),
@@ -3912,7 +3916,7 @@ export default function StandardWorkBoard() {
                           key={hour}
                           style={boardBorder}
                           onDragOver={(event) => event.preventDefault()}
-                          onDrop={(event) => handleTaskDrop(event, lane.id, gridDate, hour)}
+                          onDrop={(event) => handleTaskDrop(event, lane.id, gridDate, hour, true)}
                         />
                       ))}
                       {(laneMode === "location" ? locationLayout : laneTasks.map((task) => ({ task })))
