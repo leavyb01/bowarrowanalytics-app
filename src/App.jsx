@@ -26,6 +26,7 @@ import { compareLocations, weekBounds } from "./lib/location-comparison";
 import { isOverdue, localDateKey, overdueDates } from "./lib/overdue";
 import { taskTimesForDatabase, toUtcTimestamp } from "./lib/task-time";
 import { hourFromDrop } from "./lib/drag-time";
+import { assigneeLabel, databaseAssignee, normalizeAssignee } from "./lib/assignee";
 
 const HOURS = Array.from({ length: 24 }, (_, index) => index);
 const dateValue = (input) => new Date(`${input}T00:00:00`);
@@ -254,7 +255,7 @@ const normalizeTask = (task) => ({
   resourceId: task.resource_id ?? task.resourceId ?? "101",
   title: task.title ?? "Untitled task",
   type: task.type ?? "booking",
-  person: task.person ?? "Unassigned",
+  person: normalizeAssignee(task.person),
 start: task.start_at ?? task.start ?? new Date().toISOString(),
 end: task.end_at ?? task.end ?? new Date().toISOString(),
   status: task.status ?? "scheduled",
@@ -273,7 +274,7 @@ id: task.id,
 resource_id: task.resourceId,
 title: task.title,
 type: task.type,
-person: task.person,
+person: databaseAssignee(task.person),
 ...taskTimesForDatabase(task),
 status: task.status,
 note: task.note,
@@ -524,7 +525,7 @@ export default function StandardWorkBoard() {
     resourceId: "101",
     title: "Turnover clean",
     type: "cleaning",
-    person: "Maria",
+    person: "",
     start: `${getDateOffsetISO()}T10:00`,
     end: `${getDateOffsetISO()}T11:00`,
     note: "",
@@ -583,6 +584,7 @@ export default function StandardWorkBoard() {
       ? initialPeople.filter((person) => person.id !== "Guest").map((person) => [person.id, person])
       : teamMembers.map((member) => [member.name, { id: member.name, name: member.name, role: member.role || "Team member" }]);
     const map = new Map(base);
+    map.set("", { id: "", name: "Unassigned", role: "" });
     tasks.forEach((task) => {
       if (!task.person || task.person === "Guest" || task.person === "Customer") return;
       if (!map.has(task.person)) {
@@ -793,6 +795,19 @@ export default function StandardWorkBoard() {
             setTeamAbsences((current) => current.filter((absence) => absence.member_id !== id));
           }
           if (table === "team_absences") setTeamAbsences((current) => current.filter((absence) => absence.id !== id));
+        })
+        .on("broadcast", { event: "task_unassigned" }, async ({ payload }) => {
+          if (payload?.id == null) return;
+          const { data, error } = await supabase.from("standard_work_tasks").select("*").eq("org_id", activeOrgId).eq("id", payload.id).maybeSingle();
+          if (cancelled) return;
+          if (error) {
+            setSyncMessage("Could not verify an activity's access after reassignment. Refresh the board.");
+            return;
+          }
+          if (!data) {
+            setTasks((current) => current.filter((task) => task.id !== payload.id));
+            setSelectedTask((current) => current?.id === payload.id ? null : current);
+          }
         })
         .subscribe();
     };
@@ -1286,7 +1301,7 @@ export default function StandardWorkBoard() {
       session?.user?.email ? session.user.email.split("@")[0] : "",
     ].filter(Boolean);
 
-    const knownNames = personLanes.map((person) => person.name || person.id);
+    const knownNames = personLanes.filter((person) => person.id !== "").map((person) => person.name || person.id);
 
     for (const candidate of candidateNames) {
       const normalized = String(candidate).trim();
@@ -1558,7 +1573,7 @@ export default function StandardWorkBoard() {
     setSelectedDate(formatDateISO(addDays(current, direction * step)));
   };
 
-  const laneMatches = (task) => laneMode === "resource" ? task.resourceId : laneMode === "location" ? taskLocationLaneId(task, resources) : task.person;
+  const laneMatches = (task) => laneMode === "resource" ? task.resourceId : laneMode === "location" ? taskLocationLaneId(task, resources) : normalizeAssignee(task.person);
   const getLaneName = (lane) => lane.name || lane.id;
   const getResourceState = (lane) => {
     if (!lane || laneMode !== "resource") {
@@ -1641,10 +1656,10 @@ export default function StandardWorkBoard() {
     setPendingMove({
       taskId: taskToMove.id,
       title: taskToMove.title,
-      from: `${toDateTimeLabel(taskToMove.start)} (${laneMode === "resource" ? taskToMove.resourceId : laneMode === "location" ? locationLanes.find((lane) => lane.id === laneId)?.name : taskToMove.person})`,
-      to: `${toDateTimeLabel(targetStart)} (${laneMode === "location" ? locationLanes.find((lane) => lane.id === laneId)?.name : laneId})`,
+      from: `${toDateTimeLabel(taskToMove.start)} (${laneMode === "resource" ? taskToMove.resourceId : laneMode === "location" ? locationLanes.find((lane) => lane.id === laneId)?.name : assigneeLabel(taskToMove.person)})`,
+      to: `${toDateTimeLabel(targetStart)} (${laneMode === "location" ? locationLanes.find((lane) => lane.id === laneId)?.name : laneMode === "person" ? assigneeLabel(laneId) : laneId})`,
       targetLaneId: laneId,
-      targetLaneName: laneMode === "location" ? locationLanes.find((lane) => lane.id === laneId)?.name : laneId,
+      targetLaneName: laneMode === "location" ? locationLanes.find((lane) => lane.id === laneId)?.name : laneMode === "person" ? assigneeLabel(laneId) : laneId,
       targetStart,
       targetEnd,
       originalStart,
@@ -1879,15 +1894,20 @@ export default function StandardWorkBoard() {
   const addTask = async () => {
     const formStart = new Date(form.start);
     const formEnd = new Date(form.end);
-    if (!form.title.trim() || !form.person.trim() || !Number.isFinite(formStart.getTime()) || !Number.isFinite(formEnd.getTime()) || formEnd <= formStart) {
-      setNotice("Add a valid assignee and a start/end time that makes sense.");
+    if (!form.title.trim() || !Number.isFinite(formStart.getTime()) || !Number.isFinite(formEnd.getTime()) || formEnd <= formStart) {
+      setNotice("Add a title and a start/end time that makes sense.");
       return;
     }
 
-    const assignee = teamMembers.find((member) => member.name.trim().toLowerCase() === form.person.trim().toLowerCase());
+    const person = normalizeAssignee(form.person);
+    if (!person && ownWorkOnly) {
+      setNotice("Daily Operations users must assign activities to themselves.");
+      return;
+    }
+    const assignee = teamMembers.find((member) => member.name.trim().toLowerCase() === person.toLowerCase());
     const isDemoMode = !hasSupabase || !supabase || demoAccess;
     const keepsExistingPerson = editingTaskId !== null && tasks.find((task) => task.id === editingTaskId)?.person === form.person;
-    if (!isDemoMode && !assignee && !keepsExistingPerson) {
+    if (person && !isDemoMode && !assignee && !keepsExistingPerson) {
       setNotice("Pick someone from My Team. Add them on the My Team page first.");
       return;
     }
@@ -1916,7 +1936,7 @@ export default function StandardWorkBoard() {
         resourceId: form.resourceId,
         title: form.title,
         type: form.type,
-        person: form.person,
+        person,
         start: toUtcTimestamp(formStart),
         end: toUtcTimestamp(formEnd),
         note: form.note,
@@ -1937,7 +1957,7 @@ export default function StandardWorkBoard() {
       resourceId: form.resourceId,
       title: form.title,
       type: form.type,
-      person: form.person,
+      person,
       start: toUtcTimestamp(formStart),
       end: toUtcTimestamp(formEnd),
       status: "scheduled",
@@ -2011,7 +2031,7 @@ export default function StandardWorkBoard() {
     if (!ownWorkOnly) return baseLanes;
 
     if (laneMode === "person") {
-      return baseLanes.filter((lane) => ownNames.has(getLaneName(lane).trim().toLowerCase()));
+      return baseLanes.filter((lane) => lane.id !== "" && ownNames.has(getLaneName(lane).trim().toLowerCase()));
     }
 
     if (laneMode === "location") {
@@ -3941,7 +3961,7 @@ export default function StandardWorkBoard() {
                                 <p className="text-[11px] font-bold leading-tight break-words">{task.title}</p>
                                 {renderTaskStatusIndicator(task)}
                               </div>
-                              <p className="mt-1 text-[10px] opacity-80 leading-tight break-words">{laneMode === "location" ? `${resources.find((resource) => resource.id === task.resourceId)?.name || task.resourceId || "Unassigned resource"} · ` : ""}{task.person}</p>
+                              <p className="mt-1 text-[10px] opacity-80 leading-tight break-words">{laneMode === "location" ? `${resources.find((resource) => resource.id === task.resourceId)?.name || task.resourceId || "Unassigned resource"} · ` : ""}{assigneeLabel(task.person)}</p>
                               <p className="mt-0.5 text-[10px] opacity-70 leading-tight break-words">{toTimeLabel(Math.floor(startsAt))}–{toTimeLabel(Math.ceil(endsAt))}</p>
                               {task.status === "completed" && (() => {
                                 const completion = getCompletionMeta(task);
@@ -4144,7 +4164,7 @@ export default function StandardWorkBoard() {
             <div className="mt-5 space-y-3 rounded-xl bg-slate-50 p-4 text-sm">
               <p className="flex items-center gap-2"><BedDouble size={16} /><b>Resource:</b> {resources.find((resource) => resource.id === selectedTask.resourceId)?.name || selectedTask.resourceId || "Unassigned"}</p>
               <p className="flex items-center gap-2"><BedDouble size={16} /><b>Location:</b> {locationName(resources.find((resource) => resource.id === selectedTask.resourceId)) || "Unassigned"}</p>
-              <p className="flex items-center gap-2"><Users size={16} /><b>Assigned:</b> {selectedTask.person}</p>
+              <p className="flex items-center gap-2"><Users size={16} /><b>Assigned:</b> {assigneeLabel(selectedTask.person)}</p>
               <p className="flex items-center gap-2"><Clock3 size={16} /><b>Time:</b> {new Date(selectedTask.start).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}–{new Date(selectedTask.end).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</p>
               {(() => {
                 const updated = getUpdatedMeta(selectedTask);
@@ -4293,7 +4313,7 @@ export default function StandardWorkBoard() {
                         >
                           <span>
                             <span className="font-semibold text-slate-800">{task.title}</span>
-                            <span className="block text-xs text-slate-500">{typeLabels[task.type] || task.type} · {task.person}</span>
+                            <span className="block text-xs text-slate-500">{typeLabels[task.type] || task.type} · {assigneeLabel(task.person)}</span>
                           </span>
                           <span className="text-xs text-slate-500">{formatMinutes(Math.round((new Date(task.end) - new Date(task.start)) / 60000))}</span>
                         </button>
@@ -4309,15 +4329,15 @@ export default function StandardWorkBoard() {
               <label className="text-sm text-slate-700">Work type<select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })} className="mt-1 w-full rounded-lg border p-2.5">{workTypes.map((type) => <option key={type.id} value={type.id}>{type.name}</option>)}</select></label>
               <label className="text-sm sm:col-span-2 text-slate-700">Task<input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className="mt-1 w-full rounded-lg border p-2.5" /></label>
               <label className="text-sm sm:col-span-2 text-slate-700">Assigned person{!hasSupabase || !supabase || demoAccess ? (
-                <><input list="team-member-options" value={form.person} onChange={(e) => setForm({ ...form, person: e.target.value })} placeholder="e.g. Maria" className="mt-1 w-full rounded-lg border p-2.5" /><datalist id="team-member-options">{teamMembers.map((member) => <option key={member.id} value={member.name} />)}</datalist></>
+                <><input list="team-member-options" value={form.person} onChange={(e) => setForm({ ...form, person: e.target.value })} placeholder="Unassigned (or enter a name)" className="mt-1 w-full rounded-lg border p-2.5" /><datalist id="team-member-options">{teamMembers.map((member) => <option key={member.id} value={member.name} />)}</datalist></>
               ) : (
                 <select value={form.person} onChange={(e) => setForm({ ...form, person: e.target.value })} className="mt-1 w-full rounded-lg border bg-white p-2.5">
-                  <option value="">Select from My Team…</option>
+                  <option value="" disabled={ownWorkOnly}>Unassigned</option>
                   {form.person && !teamMembers.some((member) => member.name === form.person) && <option value={form.person}>{form.person} (not in My Team)</option>}
                   {teamMembers.map((member) => <option key={member.id} value={member.name}>{member.name}</option>)}
                 </select>
               )}
-              {!hasSupabase || !supabase || demoAccess ? null : teamMembers.length === 0 && <span className="mt-1 block text-xs text-amber-700">No one in My Team yet. Add people on the My Team page first.</span>}</label>
+              {!hasSupabase || !supabase || demoAccess ? null : teamMembers.length === 0 && <span className="mt-1 block text-xs text-amber-700">No one in My Team yet. You can leave this unassigned or add people on the My Team page.</span>}</label>
               <label className="text-sm text-slate-700">Start<input type="datetime-local" value={form.start} onChange={(e) => setForm({ ...form, start: e.target.value })} className="mt-1 w-full rounded-lg border p-2.5" /></label>
               <label className="text-sm text-slate-700">End<input type="datetime-local" value={form.end} onChange={(e) => setForm({ ...form, end: e.target.value })} className="mt-1 w-full rounded-lg border p-2.5" /></label>
               <label className="text-sm sm:col-span-2 text-slate-700">Notes<textarea value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} rows={3} className="mt-1 w-full rounded-lg border p-2.5" /></label>

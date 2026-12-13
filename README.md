@@ -17,6 +17,14 @@ start date. Selecting a date opens a filtered day in Location view and clears
 other board filters; use **Show all activities** to remove the overdue filter.
 Overdue alerts cover loaded activity, not necessarily all older history.
 
+Managers and admins can leave activities unassigned. They appear in an
+Unassigned lane in Person view and can be assigned later. Run
+`supabase/unassigned_task_privacy.sql` before deploying this feature: it adds
+a restrictive policy preventing Daily Operations users from reading or writing
+unassigned activities. It does not replace the own-work policies in
+`scale_and_privacy.sql`. Unassigned activities still count as planned work and,
+when overdue, appear in overdue alerts for managers and admins.
+
 ## Location comparisons and contracted hours
 
 Run `supabase/team_capacity.sql` in the Supabase SQL editor after `team.sql`
