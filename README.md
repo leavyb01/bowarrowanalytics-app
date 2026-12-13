@@ -12,6 +12,11 @@ location, edit the activity and choose a resource in that location.
 Run the location grouping and layout tests with
 `node --test tests/location-lanes.test.js`.
 
+The overdue alert includes buttons for each loaded overdue activity's planned
+start date. Selecting a date opens a filtered day in Location view and clears
+other board filters; use **Show all activities** to remove the overdue filter.
+Overdue alerts cover loaded activity, not necessarily all older history.
+
 ## Location comparisons and contracted hours
 
 Run `supabase/team_capacity.sql` in the Supabase SQL editor after `team.sql`

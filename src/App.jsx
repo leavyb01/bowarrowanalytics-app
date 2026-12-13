@@ -23,6 +23,7 @@ import {
 import { supabase, hasSupabase } from "./lib/supabase";
 import { layoutLocationTasks, locationName, makeLocationLanes, taskLocationLaneId } from "./lib/location-lanes";
 import { compareLocations, weekBounds } from "./lib/location-comparison";
+import { isOverdue, localDateKey, overdueDates } from "./lib/overdue";
 
 const HOURS = Array.from({ length: 24 }, (_, index) => index);
 const dateValue = (input) => new Date(`${input}T00:00:00`);
@@ -386,6 +387,8 @@ export default function StandardWorkBoard() {
   const [query, setQuery] = useState("");
   const [workTypeFilter, setWorkTypeFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [overdueDateFilter, setOverdueDateFilter] = useState(null);
+  const boardGridRef = useRef(null);
   const [locationFilter, setLocationFilter] = useState("all");
   const [selectedTask, setSelectedTask] = useState(null);
   const [taskAudit, setTaskAudit] = useState({ taskId: null, rows: [], loading: false, failed: false });
@@ -975,6 +978,7 @@ export default function StandardWorkBoard() {
   const activeOrgName = activeMembership?.organisations?.name || "";
 
   const selectOrganisation = (orgId) => {
+    setOverdueDateFilter(null);
     if (sessionUserId) {
       try {
         if (orgId) {
@@ -1550,6 +1554,7 @@ export default function StandardWorkBoard() {
   };
 
   const navigateDate = (direction) => {
+    setOverdueDateFilter(null);
     const current = dateValue(selectedDate);
     const step = viewMode === "day" ? 1 : viewMode === "week" ? 7 : viewMode === "month" ? 30 : 1;
     setSelectedDate(formatDateISO(addDays(current, direction * step)));
@@ -2045,7 +2050,7 @@ export default function StandardWorkBoard() {
     const scoped = ownWorkOnly ? tasks.filter(isOwnTask) : tasks;
     const open = scoped.filter((task) => task.status !== "completed");
     const issues = scoped.filter((task) => task.type === "issue" || task.status === "issue");
-    const overdue = open.filter((task) => !(task.type === "issue" || task.status === "issue") && new Date(task.end).getTime() < Date.now());
+    const overdue = open.filter((task) => isOverdue(task, Date.now()));
     const conflicts = scoped.filter((task) => taskConflictMap.has(task.id));
     const absent = scoped.filter((task) => taskAbsence(task));
     const names = (list) => [...new Set(list.map((task) => task.title))].slice(0, 3).join(", ");
@@ -2055,14 +2060,39 @@ export default function StandardWorkBoard() {
       ...(absent.length > 0 ? [{ type: "absence", message: `${plural(absent.length, "activity")} planned on people who are booked off: ${[...new Set(absent.map((task) => task.person))].join(", ")}`, taskId: "absence" }] : []),
       ...(issues.length > 0 ? [{ type: "issue", message: `${plural(issues.length, "open issue")}: ${names(issues)}`, taskId: "issues" }] : []),
       ...(conflicts.length > 0 ? [{ type: "conflict", message: `${plural(conflicts.length, "overlapping activity")}: ${names(conflicts)}`, taskId: "conflict" }] : []),
-      ...(overdue.length > 0 ? [{ type: "overdue", message: `${plural(overdue.length, "overdue activity")}: ${names(overdue)}`, taskId: "overdue" }] : []),
+      ...(overdue.length > 0 ? [{ type: "overdue", message: `${overdue.length} overdue ${overdue.length === 1 ? "activity" : "activities"}: ${names(overdue)}`, taskId: "overdue", dates: overdueDates(overdue, Date.now()) }] : []),
     ];
   }, [taskConflictMap, tasks, teamAbsences, teamMembers, ownWorkOnly, ownNames]);
 
+  const activeOverdueDate = viewMode === "day" && selectedDate === overdueDateFilter ? overdueDateFilter : null;
   const visibleBoardTasks = useMemo(() => {
-    if (!ownWorkOnly) return filteredVisibleTasks;
-    return filteredVisibleTasks.filter(isOwnTask);
-  }, [ownNames, ownWorkOnly, filteredVisibleTasks]);
+    const scoped = ownWorkOnly ? filteredVisibleTasks.filter(isOwnTask) : filteredVisibleTasks;
+    if (!activeOverdueDate) return scoped;
+    const now = Date.now();
+    return scoped.filter((task) => isOverdue(task, now) && localDateKey(task.start) === activeOverdueDate);
+  }, [ownNames, ownWorkOnly, filteredVisibleTasks, activeOverdueDate]);
+  const visibleBoardLanes = activeOverdueDate
+    ? boardLanes.filter((lane) => visibleBoardTasks.some((task) => laneMatches(task) === lane.id))
+    : boardLanes;
+
+  const showOverdueDate = (date) => {
+    setSelectedDate(date);
+    setViewMode("day");
+    setLaneMode("location");
+    setLocationFilter("all");
+    setStatusFilter("all");
+    setWorkTypeFilter("all");
+    setQuery("");
+    setOverdueDateFilter(date);
+  };
+
+  useEffect(() => {
+    if (!activeOverdueDate) return undefined;
+    const frame = requestAnimationFrame(() => {
+      boardGridRef.current?.querySelector("[data-overdue-card]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeOverdueDate]);
 
   const getTaskCompletionVarianceMinutes = (task) => {
     if (task.status !== "completed") return 0;
@@ -3694,7 +3724,7 @@ export default function StandardWorkBoard() {
 
         <section className="mb-5 grid gap-4 lg:grid-cols-4">
           {[
-            [Users, "Lanes", `${boardLanes.length}`, laneMode === "location" ? "Locations" : laneMode === "person" ? "People" : "Resources"],
+            [Users, "Lanes", `${visibleBoardLanes.length}`, laneMode === "location" ? "Locations" : laneMode === "person" ? "People" : "Resources"],
             [CheckCircle2, "Open tasks", tasks.filter((task) => task.status !== "completed" && task.type !== "issue").length, "Across the plan"],
             [AlertTriangle, "Open issues", openIssues, openIssues ? "Requires attention" : "No blockers"],
             [Check, "Completed", completedCount, "Closed tasks"],
@@ -3723,7 +3753,7 @@ export default function StandardWorkBoard() {
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex items-center gap-1 rounded-lg border bg-slate-50 p-1">
                 {['day', 'week', 'month', 'custom'].map((mode) => (
-                  <button key={mode} onClick={() => setViewMode(mode)} className={`rounded-md px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${viewMode === mode ? 'bg-[#103c2d] text-white' : 'text-slate-600'}`}>
+                  <button key={mode} onClick={() => { setOverdueDateFilter(null); setViewMode(mode); }} className={`rounded-md px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${viewMode === mode ? 'bg-[#103c2d] text-white' : 'text-slate-600'}`}>
                     {mode}
                   </button>
                 ))}
@@ -3782,6 +3812,14 @@ export default function StandardWorkBoard() {
             </p>
           )}
 
+          {activeOverdueDate && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-orange-200 bg-orange-50 px-4 py-2 text-sm text-orange-900" role="status">
+              <span>Showing overdue activities due to start on {toDateLabel(dateValue(activeOverdueDate), "full")}. Other board filters were cleared when this date was selected.</span>
+              <button type="button" onClick={() => setOverdueDateFilter(null)} className="rounded-lg border border-orange-300 bg-white px-3 py-1 font-semibold hover:bg-orange-100">Show all activities</button>
+              {visibleBoardLanes.length === 0 && <span className="w-full">No overdue activities match the current filters.</span>}
+            </div>
+          )}
+
           {operationalAlerts.length > 0 && (
             <div className="border-b border-rose-200 bg-rose-50 p-4">
               <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.14em] text-rose-800">
@@ -3794,13 +3832,31 @@ export default function StandardWorkBoard() {
                     className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${alert.type === "absence" ? "border-rose-300 bg-rose-100 text-rose-900" : alert.type === "issue" ? "border-rose-200 bg-white text-rose-800" : alert.type === "overdue" ? "border-orange-200 bg-orange-50 text-orange-800" : "border-sky-200 bg-sky-50 text-sky-800"}`}
                   >
                     {alert.message}
+                    {alert.dates && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <span>Planned start:</span>
+                        {alert.dates.map(({ date, count }) => (
+                          <button
+                            key={date}
+                            type="button"
+                            onClick={() => showOverdueDate(date)}
+                            aria-pressed={activeOverdueDate === date}
+                            aria-label={`Show ${count} overdue ${count === 1 ? "activity" : "activities"} starting ${toDateLabel(dateValue(date), "full")}`}
+                            className={`rounded-full border px-3 py-1 font-semibold transition ${activeOverdueDate === date ? "border-orange-800 bg-orange-700 text-white" : "border-orange-300 bg-white text-orange-900 hover:bg-orange-100"}`}
+                          >
+                            {toDateLabel(dateValue(date), "full")} · {count}
+                          </button>
+                        ))}
+                        {hasSupabase && !demoAccess && loadedFrom && <span className="text-orange-800">Based on loaded activity; older history loads when viewed.</span>}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
             </div>
           )}
 
-          <div className="overflow-x-auto">
+          <div ref={boardGridRef} className="overflow-x-auto">
             {showTimeGrid ? (
               <div className="min-w-[1480px]">
                 <div className="grid bg-slate-50" style={{ gridTemplateColumns: `240px repeat(${HOURS.length}, minmax(58px, 1fr))`, ...boardBorder }}>
@@ -3810,7 +3866,7 @@ export default function StandardWorkBoard() {
                   ))}
                 </div>
 
-                {boardLanes.map((lane) => {
+                {visibleBoardLanes.map((lane) => {
                   const roomState = laneMode === "resource" ? getResourceState(lane) : null;
                   const laneAbsence = laneMode === "person" ? absenceForPerson(lane.id, gridDate) : null;
                   const laneTasks = visibleBoardTasks
@@ -3870,6 +3926,7 @@ export default function StandardWorkBoard() {
                           return (
                             <button
                               key={task.id}
+                              data-overdue-card={activeOverdueDate ? "" : undefined}
                               draggable
                               onDragStart={(event) => handleTaskDragStart(event, task)}
                               onClick={() => setSelectedTask(task)}
@@ -3919,7 +3976,7 @@ export default function StandardWorkBoard() {
                   })}
                 </div>
 
-                {boardLanes.map((lane) => {
+                {visibleBoardLanes.map((lane) => {
                   const roomState = laneMode === "resource" ? getResourceState(lane) : null;
                   return (
                   <div key={lane.id} className="grid" style={{ gridTemplateColumns: `240px repeat(${rangeDates.length}, minmax(90px, 1fr))`, ...boardBorder }}>
