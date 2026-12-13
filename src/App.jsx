@@ -21,6 +21,8 @@ import {
   X,
 } from "lucide-react";
 import { supabase, hasSupabase } from "./lib/supabase";
+import { layoutLocationTasks, locationName, makeLocationLanes, taskLocationLaneId } from "./lib/location-lanes";
+import { compareLocations, weekBounds } from "./lib/location-comparison";
 
 const HOURS = Array.from({ length: 24 }, (_, index) => index);
 const dateValue = (input) => new Date(`${input}T00:00:00`);
@@ -392,6 +394,14 @@ export default function StandardWorkBoard() {
   const [templateQuery, setTemplateQuery] = useState("");
   const [teamMembers, setTeamMembers] = useState([]);
   const [teamAbsences, setTeamAbsences] = useState([]);
+  const [teamReady, setTeamReady] = useState(false);
+  const [teamCapacity, setTeamCapacity] = useState([]);
+  const [capacityReady, setCapacityReady] = useState(false);
+  const [capacityError, setCapacityError] = useState("");
+  const [capacityMemberId, setCapacityMemberId] = useState("");
+  const [capacityForm, setCapacityForm] = useState({ hours: "" });
+  const [capacitySaving, setCapacitySaving] = useState(false);
+  const [comparisonDate, setComparisonDate] = useState(() => getDateOffsetISO());
   const emptyMemberForm = { name: "", role: "", startDate: "", allowance: "" };
   const [memberForm, setMemberForm] = useState(emptyMemberForm);
   const [editingMemberId, setEditingMemberId] = useState(null);
@@ -581,7 +591,8 @@ export default function StandardWorkBoard() {
     return [...map.values()];
   }, [tasks, teamMembers, demoAccess]);
 
-  const laneItems = laneMode === "resource" ? resources : personLanes;
+  const locationLanes = useMemo(() => makeLocationLanes(resources, tasks), [resources, tasks]);
+  const laneItems = laneMode === "resource" ? resources : laneMode === "location" ? locationLanes : personLanes;
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -600,7 +611,12 @@ export default function StandardWorkBoard() {
     let isMounted = true;
     setTeamMembers([]);
     setTeamAbsences([]);
-    if (!hasSupabase || !supabase || demoAccess || !activeOrgId) return undefined;
+    setTeamReady(false);
+    if (!hasSupabase || !supabase || demoAccess) {
+      setTeamReady(true);
+      return undefined;
+    }
+    if (!activeOrgId) return undefined;
 
     const loadTeam = async () => {
       const [membersResult, absencesResult] = await Promise.all([
@@ -614,6 +630,7 @@ export default function StandardWorkBoard() {
       }
       setTeamMembers(membersResult.data || []);
       setTeamAbsences(absencesResult.data || []);
+      setTeamReady(true);
     };
 
     loadTeam();
@@ -1026,11 +1043,14 @@ export default function StandardWorkBoard() {
     };
   }, [kpiPreset, kpiStart, kpiEnd]);
 
+  const comparisonWeek = useMemo(() => weekBounds(comparisonDate), [comparisonDate]);
+  const comparisonHistoryStart = useMemo(() => addDays(comparisonWeek.start, -7), [comparisonWeek]);
+
   // Only the last 3 months load up front; older activity is fetched when a view or KPI range reaches back that far.
   useEffect(() => {
     if (!hasSupabase || !supabase || demoAccess || !activeOrgId || !loadedFrom) return undefined;
     const earliestView = rangeDates[0]?.getTime() ?? Infinity;
-    const needed = new Date(Math.min(earliestView, kpiRange.start.getTime()));
+    const needed = new Date(Math.min(earliestView, kpiRange.start.getTime(), comparisonHistoryStart.getTime()));
     needed.setHours(0, 0, 0, 0);
     needed.setDate(needed.getDate() - 1);
     if (needed.getTime() >= new Date(loadedFrom).getTime()) return undefined;
@@ -1054,7 +1074,7 @@ export default function StandardWorkBoard() {
     return () => {
       cancelled = true;
     };
-  }, [rangeDates, kpiRange, loadedFrom, activeOrgId, demoAccess]);
+  }, [rangeDates, kpiRange, loadedFrom, activeOrgId, demoAccess, comparisonHistoryStart]);
 
   const rangeLabel = useMemo(() => {
     if (viewMode === "day") return toDateLabel(dateValue(selectedDate), "full");
@@ -1068,8 +1088,8 @@ export default function StandardWorkBoard() {
   }, [viewMode, selectedDate, customStart, customEnd, rangeDates]);
 
   const locationOptions = useMemo(
-    () => [...new Set(resourcesConfig.map((resource) => resource.zone).filter(Boolean))],
-    [resourcesConfig]
+    () => [...new Set(resources.map(locationName).filter(Boolean))],
+    [resources]
   );
 
   const visibleTasks = useMemo(() => {
@@ -1079,7 +1099,7 @@ export default function StandardWorkBoard() {
       const end = new Date(task.end);
       const startKey = formatDateISO(start);
       const endKey = formatDateISO(end);
-      const matchesLocation = locationFilter === "all" || (resources.find((resource) => resource.id === task.resourceId)?.zone || "") === locationFilter;
+      const matchesLocation = locationFilter === "all" || locationName(resources.find((resource) => resource.id === task.resourceId)) === locationFilter;
       const matchesStatus = statusFilter === "all"
         ? true
         : statusFilter === "issue"
@@ -1092,7 +1112,7 @@ export default function StandardWorkBoard() {
   const filteredVisibleTasks = useMemo(() => {
     const byType = workTypeFilter === "all" ? visibleTasks : visibleTasks.filter((task) => task.type === workTypeFilter);
     if (locationFilter === "all") return byType;
-    const byLocation = byType.filter((task) => (resources.find((resource) => resource.id === task.resourceId)?.zone || "") === locationFilter);
+    const byLocation = byType.filter((task) => locationName(resources.find((resource) => resource.id === task.resourceId)) === locationFilter);
     return byLocation;
   }, [locationFilter, resources, visibleTasks, workTypeFilter]);
 
@@ -1290,6 +1310,40 @@ export default function StandardWorkBoard() {
   ].filter(Boolean).map((name) => String(name).trim().toLowerCase())), [cleanerDisplayNameValue, profile, session]);
   const isOwnTask = (task) => Boolean(task.person && ownNames.has(String(task.person).trim().toLowerCase()));
   const ownWorkOnly = currentRole === "operations";
+  const canManageCapacity = ["admin", "manager"].includes(currentRole);
+
+  useEffect(() => {
+    let active = true;
+    setTeamCapacity([]);
+    setCapacityError("");
+    setCapacityReady(false);
+    setCapacityMemberId("");
+    setCapacityForm({ hours: "" });
+    if (!canManageCapacity) return () => { active = false; };
+    if (!hasSupabase || !supabase || demoAccess) {
+      setCapacityReady(true);
+      return () => { active = false; };
+    }
+    if (!activeOrgId) return () => { active = false; };
+    const load = async () => {
+      const { data, error } = await supabase.from("team_capacity").select("*").eq("org_id", activeOrgId);
+      if (!active) return;
+      if (error) {
+        setCapacityError("Could not load contracted hours. Ask an administrator to run team_capacity.sql and check permissions.");
+        return;
+      }
+      setTeamCapacity(data || []);
+      setCapacityReady(true);
+    };
+    load();
+    return () => { active = false; };
+  }, [activeOrgId, canManageCapacity, demoAccess]);
+
+  const locationComparison = useMemo(() => compareLocations({
+    resources, tasks, members: teamMembers, capacities: teamCapacity,
+    start: comparisonWeek.start, end: comparisonWeek.end,
+  }), [resources, tasks, teamMembers, teamCapacity, comparisonWeek]);
+  const comparisonLoading = Boolean(!teamReady || (hasSupabase && !demoAccess && (!loadedFrom || new Date(loadedFrom) > comparisonHistoryStart)));
 
   const selectedTaskId = selectedTask?.id ?? null;
   const selectedTaskUpdatedAt = selectedTask?.updated_at;
@@ -1501,7 +1555,7 @@ export default function StandardWorkBoard() {
     setSelectedDate(formatDateISO(addDays(current, direction * step)));
   };
 
-  const laneMatches = (task) => (laneMode === "resource" ? task.resourceId : task.person);
+  const laneMatches = (task) => laneMode === "resource" ? task.resourceId : laneMode === "location" ? taskLocationLaneId(task, resources) : task.person;
   const getLaneName = (lane) => lane.name || lane.id;
   const getResourceState = (lane) => {
     if (!lane || laneMode !== "resource") {
@@ -1562,6 +1616,13 @@ export default function StandardWorkBoard() {
     const taskToMove = tasks.find((task) => task.id === taskId);
     if (!taskToMove || !taskId) return;
 
+    if (laneMode === "location" && taskLocationLaneId(taskToMove, resources) !== laneId) {
+      setDraggedTaskId(null);
+      setNotice("To move an activity to another location, edit it and choose a resource in that location.");
+      setTimeout(() => setNotice(""), 6000);
+      return;
+    }
+
     const originalStart = new Date(taskToMove.start);
     const originalEnd = new Date(taskToMove.end);
     const durationMs = originalEnd.getTime() - originalStart.getTime();
@@ -1572,9 +1633,10 @@ export default function StandardWorkBoard() {
     setPendingMove({
       taskId: taskToMove.id,
       title: taskToMove.title,
-      from: `${toDateTimeLabel(taskToMove.start)} (${laneMode === "resource" ? taskToMove.resourceId : taskToMove.person})`,
-      to: `${toDateTimeLabel(targetStart)} (${laneId})`,
+      from: `${toDateTimeLabel(taskToMove.start)} (${laneMode === "resource" ? taskToMove.resourceId : laneMode === "location" ? locationLanes.find((lane) => lane.id === laneId)?.name : taskToMove.person})`,
+      to: `${toDateTimeLabel(targetStart)} (${laneMode === "location" ? locationLanes.find((lane) => lane.id === laneId)?.name : laneId})`,
       targetLaneId: laneId,
+      targetLaneName: laneMode === "location" ? locationLanes.find((lane) => lane.id === laneId)?.name : laneId,
       targetStart,
       targetEnd,
       originalStart,
@@ -1598,7 +1660,7 @@ export default function StandardWorkBoard() {
           ...current,
           targetStart: nextStart,
           targetEnd: nextEnd,
-          to: `${toDateTimeLabel(nextStart)} (${current.targetLaneId})`,
+          to: `${toDateTimeLabel(nextStart)} (${current.targetLaneName})`,
         };
       }
 
@@ -1609,7 +1671,7 @@ export default function StandardWorkBoard() {
           ...current,
           targetStart: nextStart,
           targetEnd: nextEnd,
-          to: `${toDateTimeLabel(nextStart)} (${current.targetLaneId})`,
+          to: `${toDateTimeLabel(nextStart)} (${current.targetLaneName})`,
         };
       }
 
@@ -1619,7 +1681,7 @@ export default function StandardWorkBoard() {
         ...current,
         targetStart: nextStart,
         targetEnd: nextEnd,
-        to: `${toDateTimeLabel(nextStart)} (${current.targetLaneId})`,
+        to: `${toDateTimeLabel(nextStart)} (${current.targetLaneName})`,
       };
     });
   };
@@ -1933,8 +1995,8 @@ export default function StandardWorkBoard() {
   };
 
   const boardLanes = useMemo(() => {
-    const locationScopedLanes = laneMode === "resource"
-      ? laneItems.filter((lane) => locationFilter === "all" || (lane.zone || "") === locationFilter)
+    const locationScopedLanes = laneMode === "resource" || laneMode === "location"
+      ? laneItems.filter((lane) => locationFilter === "all" || (laneMode === "location" ? lane.location : locationName(lane)) === locationFilter)
       : laneItems;
     const baseLanes = locationScopedLanes.filter(queryMatches);
     if (!ownWorkOnly) return baseLanes;
@@ -1943,8 +2005,13 @@ export default function StandardWorkBoard() {
       return baseLanes.filter((lane) => ownNames.has(getLaneName(lane).trim().toLowerCase()));
     }
 
+    if (laneMode === "location") {
+      const ownLocations = new Set(tasks.filter(isOwnTask).map((task) => taskLocationLaneId(task, resources)));
+      return baseLanes.filter((lane) => ownLocations.has(lane.id));
+    }
+
     return baseLanes.filter((lane) => cleanerAssignedResourceIds.some((resourceId) => String(resourceId).toLowerCase() === String(lane.id || "").toLowerCase()));
-  }, [cleanerAssignedResourceIds, ownNames, ownWorkOnly, laneItems, laneMode, locationFilter, query]);
+  }, [cleanerAssignedResourceIds, ownNames, ownWorkOnly, laneItems, laneMode, locationFilter, query, resources, tasks]);
 
   const taskConflictMap = useMemo(() => {
     const conflicts = new Set();
@@ -2181,6 +2248,39 @@ export default function StandardWorkBoard() {
 
   const canManageTeam = ["admin", "manager"].includes(currentRole);
   const useLocalTeam = !hasSupabase || !supabase || demoAccess;
+  const selectCapacityMember = (memberId) => {
+    const saved = teamCapacity.find((item) => item.member_id === memberId);
+    setCapacityMemberId(memberId);
+    setCapacityForm({
+      hours: saved?.weekly_hours == null ? "" : String(saved.weekly_hours),
+    });
+  };
+  const saveCapacity = async () => {
+    if (!canManageCapacity || !capacityReady || !teamMembers.some((member) => member.id === capacityMemberId)) {
+      setCapacityError("Choose a team member before saving their working hours.");
+      return;
+    }
+    const hoursText = capacityForm.hours.trim();
+    const hours = hoursText === "" ? null : Number(hoursText);
+    if (hours !== null && (!Number.isFinite(hours) || hours < 0 || hours > 168)) {
+      setCapacityError("Weekly contracted hours must be between 0 and 168.");
+      return;
+    }
+    setCapacitySaving(true);
+    setCapacityError("");
+    const record = { member_id: capacityMemberId, weekly_hours: hours };
+    if (!useLocalTeam) {
+      const { error } = await supabase.from("team_capacity").upsert({ ...record, org_id: activeOrgId }, { onConflict: "org_id,member_id" });
+      if (error) {
+        setCapacityError("Could not save contracted hours. Check your permissions and that team_capacity.sql has been run.");
+        setCapacitySaving(false);
+        return;
+      }
+    }
+    setTeamCapacity((current) => [...current.filter((item) => item.member_id !== record.member_id), record]);
+    setCapacitySaving(false);
+    setNotice("Weekly contracted hours saved.");
+  };
   const absenceTypes = {
     holiday: { label: "Holiday", cell: "bg-sky-200 text-sky-900" },
     sick: { label: "Sick", cell: "bg-rose-200 text-rose-900" },
@@ -2431,6 +2531,28 @@ export default function StandardWorkBoard() {
         {notice && (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">{notice}</div>
         )}
+
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <h2 className="text-lg font-semibold text-slate-900">Weekly contracted hours</h2>
+          <p className="mt-1 text-sm text-slate-600">Set contracted hours for each person. People can be assigned activities at any location.</p>
+          {useLocalTeam && <p className="mt-1 text-xs text-amber-700">Demo changes are temporary and will be lost on refresh.</p>}
+          {capacityError && <p role="alert" className="mt-3 rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{capacityError}</p>}
+          {capacityReady && (
+            <div className="mt-4 grid gap-3 md:grid-cols-4 md:items-end">
+              <label className="text-xs font-medium uppercase tracking-[0.12em] text-slate-500">Person
+                <select value={capacityMemberId} onChange={(event) => selectCapacityMember(event.target.value)} className={inputClass}>
+                  <option value="">Choose...</option>
+                  {teamMembers.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}
+                </select>
+              </label>
+              <label className="text-xs font-medium uppercase tracking-[0.12em] text-slate-500">Contracted hours per week
+                <input type="number" min="0" max="168" step="0.25" placeholder="Not set" value={capacityForm.hours} onChange={(event) => setCapacityForm({ ...capacityForm, hours: event.target.value })} className={inputClass} />
+              </label>
+              <button type="button" onClick={saveCapacity} disabled={capacitySaving || !capacityMemberId} className="rounded-xl bg-[#103c2d] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">Save working hours</button>
+            </div>
+          )}
+          {!capacityReady && !capacityError && <p className="mt-3 text-sm text-slate-500">Loading working hours…</p>}
+        </section>
 
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="mb-4 flex items-center justify-between gap-3">
@@ -2913,6 +3035,76 @@ export default function StandardWorkBoard() {
 
   const renderKpiPage = () => (
     <main className="mx-auto max-w-[1700px] p-6">
+      <section className="mb-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900">Compare locations</h2>
+            <p className="mt-1 text-sm text-slate-600">Compare a Monday–Sunday week with the previous week.</p>
+          </div>
+          <label className="text-sm text-slate-700">Choose a date in the week
+            <input type="date" value={comparisonDate} onChange={(event) => { if (event.target.value) setComparisonDate(event.target.value); }} className="ml-2 rounded-lg border px-3 py-2" />
+          </label>
+        </div>
+        <p className="mt-3 text-xs text-slate-600">
+          Week of {toDateLabel(comparisonWeek.start, "full")} to {toDateLabel(addDays(comparisonWeek.end, -1), "full")}.
+          Activity and issue counts are based on their planned start date and current status. Issue cards are excluded from activity counts and planned hours. Delay is the recorded issue delay.
+        </p>
+        <p className="mt-1 text-xs text-slate-600">
+          Contracted hours are allocated proportionally to each person’s planned hours at each location. People with no planned work cannot be allocated. Resource counts are configured resources, not measured availability. Estimates are not actual attendance or payroll figures. Absences, breaks and historic changes to hours or locations are not accounted for. Overlapping activities are counted once per person at each location; work overlapping across locations can appear in both.
+        </p>
+        {(capacityError || syncMessage) && <p role="alert" className="mt-3 rounded-lg bg-rose-50 p-3 text-sm text-rose-800">{capacityError || syncMessage}</p>}
+        {!capacityReady || comparisonLoading ? (
+          <p className="mt-4 text-sm text-slate-500">Comparisons are unavailable until team, capacity and activity history finish loading.</p>
+        ) : (
+          <>
+            <div className="mt-4 overflow-x-auto">
+              <table className="min-w-[1150px] w-full text-left text-sm">
+                <thead className="bg-slate-50 text-slate-600"><tr>
+                  {["Location", "Activities", "Completed", "Issues", "Delay", "Issue reasons", "Resources", "Allocated contracted hours", "Scheduled people", "Planned hours"].map((heading) => <th key={heading} className="px-3 py-2 font-semibold">{heading}</th>)}
+                </tr></thead>
+                <tbody>
+                  {locationComparison.rows.map((row) => (
+                    <tr key={row.location} className="border-t border-slate-200 align-top">
+                      <td className="px-3 py-3 font-semibold">{row.location || "Unassigned location"}</td>
+                      <td className="px-3 py-3">{row.current.planned}<span className="block text-xs text-slate-500">Previous: {row.previous.planned}</span></td>
+                      <td className="px-3 py-3">{row.current.completed}<span className="block text-xs text-slate-500">Previous: {row.previous.completed}</span></td>
+                      <td className="px-3 py-3">{row.current.issues}<span className="block text-xs text-slate-500">Previous: {row.previous.issues}</span></td>
+                      <td className="px-3 py-3">{formatMinutes(row.current.delay)}<span className="block text-xs text-slate-500">Previous: {formatMinutes(row.previous.delay)}</span></td>
+                      <td className="max-w-60 px-3 py-3">{row.current.reasons.length ? row.current.reasons.map((item) => `${item.reason} (${item.count})`).join("; ") : "None"}</td>
+                      <td className="px-3 py-3">{row.resources}</td>
+                      <td className="px-3 py-3">{row.contractedHours === null ? "Incomplete" : !row.scheduledPeople ? "Not allocated" : `${row.contractedHours.toFixed(2)}h`}</td>
+                      <td className="px-3 py-3">{row.scheduledPeople}</td>
+                      <td className="px-3 py-3">{formatMinutes(row.scheduledMinutes)}</td>
+                    </tr>
+                  ))}
+                  {!locationComparison.rows.length && <tr><td colSpan={10} className="px-3 py-4 text-slate-500">No locations configured yet. Add a location to a resource in Settings.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-3 text-xs text-slate-600">Incomplete means scheduled activities cannot be matched uniquely to a team member or a scheduled person has no contracted hours. {locationComparison.unallocatedPeople.length} team member(s) have no uniquely matched planned work and are not allocated.</p>
+            <h3 className="mt-6 text-lg font-semibold">Estimated weekly overtime by person</h3>
+            <p className="mt-1 text-xs text-slate-600">Only activities assigned by name to a unique My Team member count. Time is deduplicated across locations. Contracted hours must be set in My Team; this is not payroll-ready.</p>
+            <div className="mt-3 overflow-x-auto">
+              <table className="min-w-[650px] w-full text-left text-sm">
+                <thead className="bg-slate-50 text-slate-600"><tr>
+                  {["Person", "Contracted", "Planned", "Estimated overtime"].map((heading) => <th key={heading} className="px-3 py-2 font-semibold">{heading}</th>)}
+                </tr></thead>
+                <tbody>
+                  {locationComparison.weeklyMembers.map((entry) => (
+                    <tr key={entry.member.id} className="border-t border-slate-200">
+                      <td className="px-3 py-3">{entry.member.name}</td>
+                      <td className="px-3 py-3">{entry.contractedHours === null ? "Not set" : `${entry.contractedHours}h`}</td>
+                      <td className="px-3 py-3">{entry.plannedMinutes === null ? "Duplicate name" : formatMinutes(entry.plannedMinutes)}</td>
+                      <td className="px-3 py-3">{entry.overtimeMinutes === null ? "Unavailable" : formatMinutes(entry.overtimeMinutes)}</td>
+                    </tr>
+                  ))}
+                  {!locationComparison.weeklyMembers.length && <tr><td colSpan={4} className="px-3 py-4 text-slate-500">Add people in My Team to compare contracted and planned hours.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </section>
       <section className="mb-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
         <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
           <div>
@@ -3502,7 +3694,7 @@ export default function StandardWorkBoard() {
 
         <section className="mb-5 grid gap-4 lg:grid-cols-4">
           {[
-            [Users, "Lanes", `${boardLanes.length || laneItems.length}`, "Live resources"],
+            [Users, "Lanes", `${boardLanes.length}`, laneMode === "location" ? "Locations" : laneMode === "person" ? "People" : "Resources"],
             [CheckCircle2, "Open tasks", tasks.filter((task) => task.status !== "completed" && task.type !== "issue").length, "Across the plan"],
             [AlertTriangle, "Open issues", openIssues, openIssues ? "Requires attention" : "No blockers"],
             [Check, "Completed", completedCount, "Closed tasks"],
@@ -3537,8 +3729,8 @@ export default function StandardWorkBoard() {
                 ))}
               </div>
               <div className="flex items-center gap-1 rounded-lg border bg-slate-50 p-1">
-                {['resource', 'person'].map((mode) => (
-                  <button key={mode} onClick={() => setLaneMode(mode)} className={`rounded-md px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${laneMode === mode ? 'bg-emerald-700 text-white' : 'text-slate-600'}`}>
+                {['resource', 'location', 'person'].map((mode) => (
+                  <button key={mode} onClick={() => setLaneMode(mode)} aria-pressed={laneMode === mode} className={`rounded-md px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${laneMode === mode ? 'bg-emerald-700 text-white' : 'text-slate-600'}`}>
                     {mode}
                   </button>
                 ))}
@@ -3584,6 +3776,12 @@ export default function StandardWorkBoard() {
             </div>
           )}
 
+          {laneMode === "location" && (
+            <p className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-600">
+              Locations come from each resource’s Location setting. To move an activity to a different location, edit it and choose a resource there.
+            </p>
+          )}
+
           {operationalAlerts.length > 0 && (
             <div className="border-b border-rose-200 bg-rose-50 p-4">
               <div className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.14em] text-rose-800">
@@ -3606,7 +3804,7 @@ export default function StandardWorkBoard() {
             {showTimeGrid ? (
               <div className="min-w-[1480px]">
                 <div className="grid bg-slate-50" style={{ gridTemplateColumns: `240px repeat(${HOURS.length}, minmax(58px, 1fr))`, ...boardBorder }}>
-                  <div className="p-3 text-xs font-semibold uppercase tracking-wider text-slate-500" style={boardBorder}>Resource / location</div>
+                  <div className="p-3 text-xs font-semibold uppercase tracking-wider text-slate-500" style={boardBorder}>{laneMode === "resource" ? "Resources" : laneMode === "location" ? "Locations" : "People"}</div>
                   {HOURS.map((hour) => (
                     <div key={hour} className="p-3 text-center text-[11px] font-semibold text-slate-500" style={boardBorder}>{toTimeLabel(hour)}</div>
                   ))}
@@ -3615,8 +3813,17 @@ export default function StandardWorkBoard() {
                 {boardLanes.map((lane) => {
                   const roomState = laneMode === "resource" ? getResourceState(lane) : null;
                   const laneAbsence = laneMode === "person" ? absenceForPerson(lane.id, gridDate) : null;
+                  const laneTasks = visibleBoardTasks
+                    .filter((task) => laneMatches(task) === lane.id)
+                    .filter((task) => {
+                      const startDate = formatDateISO(new Date(task.start));
+                      const endDate = formatDateISO(new Date(task.end));
+                      return gridDate >= startDate && gridDate <= endDate;
+                    });
+                  const locationLayout = laneMode === "location" ? layoutLocationTasks(laneTasks, gridDate) : [];
+                  const laneHeight = Math.max(140, 16 + (Math.max(-1, ...locationLayout.map((item) => item.track)) + 1) * 86);
                   return (
-                  <div key={lane.id} className="grid min-h-[140px]" style={{ gridTemplateColumns: `240px repeat(${HOURS.length}, minmax(58px, 1fr))`, ...boardBorder }}>
+                  <div key={lane.id} className="grid min-h-[140px]" style={{ gridTemplateColumns: `240px repeat(${HOURS.length}, minmax(58px, 1fr))`, minHeight: laneHeight, ...boardBorder }}>
                     <div className="flex items-center justify-between gap-3 bg-white p-4" style={boardBorder}>
                       <div>
                         <p className="font-semibold">{getLaneName(lane)}</p>
@@ -3652,17 +3859,11 @@ export default function StandardWorkBoard() {
                           onDrop={(event) => handleTaskDrop(event, lane.id, gridDate, hour)}
                         />
                       ))}
-                      {visibleBoardTasks
-                        .filter((task) => laneMatches(task) === lane.id)
-                        .filter((task) => {
-                          const startDate = formatDateISO(new Date(task.start));
-                          const endDate = formatDateISO(new Date(task.end));
-                          return startDate === gridDate || endDate === gridDate || (gridDate >= startDate && gridDate <= endDate);
-                        })
-                        .map((task) => {
+                      {(laneMode === "location" ? locationLayout : laneTasks.map((task) => ({ task })))
+                        .map(({ task, left: locationLeft, width: locationWidth, track, startHour, endHour }) => {
                           const window = addTaskWindow(task);
-                          const startsAt = Math.max(window.startHour, 0);
-                          const endsAt = Math.min(window.endHour, 24);
+                          const startsAt = laneMode === "location" ? startHour : Math.max(window.startHour, 0);
+                          const endsAt = laneMode === "location" ? endHour : Math.min(window.endHour, 24);
                           const left = (startsAt / 24) * 100;
                           const width = Math.max(((endsAt - startsAt) / 24) * 100, 8);
 
@@ -3672,14 +3873,14 @@ export default function StandardWorkBoard() {
                               draggable
                               onDragStart={(event) => handleTaskDragStart(event, task)}
                               onClick={() => setSelectedTask(task)}
-                              style={{ left: `${left}%`, width: `${width}%`, lineHeight: '1.15' }}
-                              className={`absolute top-2 h-[78px] overflow-hidden rounded-xl border px-2.5 py-2 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md whitespace-normal break-words leading-tight ${taskTypeClass(task)} ${taskConflictMap.has(task.id) ? "ring-2 ring-rose-300" : ""}`}
+                              style={{ left: `${laneMode === "location" ? locationLeft : left}%`, width: `${laneMode === "location" ? locationWidth : width}%`, top: laneMode === "location" ? 8 + track * 86 : 8, lineHeight: '1.15' }}
+                              className={`absolute h-[78px] overflow-hidden rounded-xl border px-2.5 py-2 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md whitespace-normal break-words leading-tight ${taskTypeClass(task)} ${taskConflictMap.has(task.id) ? "ring-2 ring-rose-300" : ""}`}
                             >
                               <div className="flex items-start justify-between gap-1">
                                 <p className="text-[11px] font-bold leading-tight break-words">{task.title}</p>
                                 {renderTaskStatusIndicator(task)}
                               </div>
-                              <p className="mt-1 text-[10px] opacity-80 leading-tight break-words">{task.person}</p>
+                              <p className="mt-1 text-[10px] opacity-80 leading-tight break-words">{laneMode === "location" ? `${resources.find((resource) => resource.id === task.resourceId)?.name || task.resourceId || "Unassigned resource"} · ` : ""}{task.person}</p>
                               <p className="mt-0.5 text-[10px] opacity-70 leading-tight break-words">{toTimeLabel(Math.floor(startsAt))}–{toTimeLabel(Math.ceil(endsAt))}</p>
                               {task.status === "completed" && (() => {
                                 const completion = getCompletionMeta(task);
@@ -3698,7 +3899,7 @@ export default function StandardWorkBoard() {
             ) : (
               <div className="min-w-[1200px]">
                 <div className="grid bg-slate-50" style={{ gridTemplateColumns: `240px repeat(${rangeDates.length}, minmax(90px, 1fr))`, ...boardBorder }}>
-                <div className="p-3 text-xs font-semibold uppercase tracking-wider text-slate-500" style={boardBorder}>{laneMode === "resource" ? "Resource / location" : "People"}</div>
+                <div className="p-3 text-xs font-semibold uppercase tracking-wider text-slate-500" style={boardBorder}>{laneMode === "resource" ? "Resources" : laneMode === "location" ? "Locations" : "People"}</div>
                   {rangeDates.map((date) => {
                     const currentDay = isTodayDate(date);
                     return (
@@ -3785,7 +3986,7 @@ export default function StandardWorkBoard() {
                                   wordBreak: 'break-word',
                                 }}
                               >
-                                <span className="block max-w-full overflow-hidden text-ellipsis break-words">{task.title}</span>
+                                <span className="block max-w-full overflow-hidden text-ellipsis break-words">{task.title}{laneMode === "location" ? ` · ${resources.find((resource) => resource.id === task.resourceId)?.name || task.resourceId || "Unassigned resource"}` : ""}</span>
                                 {renderTaskStatusIndicator(task)}
                               </button>
                             ))}
@@ -3880,7 +4081,8 @@ export default function StandardWorkBoard() {
             </div>
 
             <div className="mt-5 space-y-3 rounded-xl bg-slate-50 p-4 text-sm">
-              <p className="flex items-center gap-2"><BedDouble size={16} /><b>Location:</b> {laneMode === "resource" ? `Resource ${selectedTask.resourceId}` : selectedTask.resourceId}</p>
+              <p className="flex items-center gap-2"><BedDouble size={16} /><b>Resource:</b> {resources.find((resource) => resource.id === selectedTask.resourceId)?.name || selectedTask.resourceId || "Unassigned"}</p>
+              <p className="flex items-center gap-2"><BedDouble size={16} /><b>Location:</b> {locationName(resources.find((resource) => resource.id === selectedTask.resourceId)) || "Unassigned"}</p>
               <p className="flex items-center gap-2"><Users size={16} /><b>Assigned:</b> {selectedTask.person}</p>
               <p className="flex items-center gap-2"><Clock3 size={16} /><b>Time:</b> {new Date(selectedTask.start).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}–{new Date(selectedTask.end).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</p>
               {(() => {

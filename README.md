@@ -1,5 +1,39 @@
 # React + Vite
 
+## Board location view
+
+Choose **Location** on the board to group activities by the Location set on
+their resource in Settings. Resources with no location (and activities whose
+resource is missing) appear under **Unassigned location**. The location and
+other board filters still apply, and operations users see only their own work.
+Drag an activity within its location to reschedule it; to move it to another
+location, edit the activity and choose a resource in that location.
+
+Run the location grouping and layout tests with
+`node --test tests/location-lanes.test.js`.
+
+## Location comparisons and contracted hours
+
+Run `supabase/team_capacity.sql` in the Supabase SQL editor after `team.sql`
+and `team_v2.sql`, before deploying the related app change. Contracted hours
+are kept separately from the team list, with access limited to organisation
+managers and admins. Set them in My Team. No home location is needed.
+
+The KPI page compares a selected Monday–Sunday week with the previous week.
+Activity/issue counts use planned start and current status; changes to current
+resource locations and contracted hours also affect historical comparisons.
+Contracted hours are allocated proportionally across locations by each person's
+planned hours. People without planned work are unallocated, not available
+capacity at a particular location. Hours are not reduced for absences and do
+not imply daily availability.
+Planned hours include only activities assigned to a uniquely named team member,
+exclude issue cards, and merge overlaps per person. Location totals can count
+the same overlapping time in different locations. Overtime is planned time
+above weekly contracted hours across all locations. It is an estimate, not
+actual worked time and not suitable for payroll without verification.
+
+Run the comparison tests with `node --test tests/location-comparison.test.js`.
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:
